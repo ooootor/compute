@@ -17,7 +17,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import time
 import traceback
 from pathlib import Path
 
@@ -188,7 +187,6 @@ def run_task(args) -> int:
     task = None
     engine_rc = 1
     ok = False
-    started = time.time()
 
     with open(log_path, "a", encoding="utf-8", errors="replace") as logf:
         try:
@@ -247,9 +245,8 @@ def run_task(args) -> int:
             traceback.print_exc(file=logf)
         ok = False
 
-    secs = int(time.time() - started)
     if ok:
-        print(f"{args.task} ok rc={engine_rc} {secs}s", flush=True)
+        print(f"{args.task} ok rc={engine_rc}", flush=True)
         return 0
     print(f"{args.task} fail rc={engine_rc}", flush=True)
     return 1
