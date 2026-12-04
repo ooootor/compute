@@ -1,0 +1,150 @@
+name: heavy
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "opaque run id"
+        required: true
+      tasks:
+        description: "comma separated task numbers"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heavy-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: { persist-credentials: false }
+      - id: m
+        env:
+          TASKS: ${{ inputs.tasks }}
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          tasks = [t.strip() for t in os.environ["TASKS"].split(",") if t.strip()]
+          if not tasks:
+              raise SystemExit("no tasks")
+          print("matrix=" + json.dumps({"include": [{"t": t} for t in tasks]}))
+          PY
+
+  run:
+    needs: plan
+    environment: heavy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with: { python-version: "3.12" }
+      - run: pip install --require-hashes -r requirements.lock
+      - id: sha
+        run: echo "sha=$(tr -d '[:space:]' < CORE_SHA)" >> "$GITHUB_OUTPUT"
+      - name: core
+        env:
+          CORE_READ_KEY: ${{ secrets.CORE_READ_KEY }}
+          CORE_REPO: ${{ secrets.CORE_REPO }}
+          CORE_SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh" "$RUNNER_TEMP/c"
+          printf '%s\n' "$CORE_READ_KEY" > "$HOME/.ssh/core_read"
+          chmod 600 "$HOME/.ssh/core_read"
+          install -m 0644 known_hosts "$HOME/.ssh/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/core_read -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+          cd "$RUNNER_TEMP/c"
+          git init -q
+          git remote add origin "git@github.com:${CORE_REPO}.git"
+          if ! git fetch -q --depth 1 origin "$CORE_SHA" > "$RUNNER_TEMP/core.log" 2>&1; then
+            echo "core fail"; exit 1
+          fi
+          git checkout -q FETCH_HEAD
+          rm -f "$HOME/.ssh/core_read"
+          echo "core ok"
+      - name: age
+        run: |
+          set -euo pipefail
+          curl -fsSLo "$RUNNER_TEMP/age.tgz" "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz"
+          echo "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd  $RUNNER_TEMP/age.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/age.tgz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/age/age" /usr/local/bin/age
+          age --version > /dev/null
+      - name: task
+        run: python launcher.py --task "${{ matrix.t }}" --run-id "${{ inputs.run_id }}" --core "$RUNNER_TEMP/c" --work "$RUNNER_TEMP/w"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: p${{ matrix.t }}
+          path: ${{ runner.temp }}/w/*.age
+          retention-days: 1
+          if-no-files-found: warn
+      - name: cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/c" "$RUNNER_TEMP/w" "$RUNNER_TEMP/age" "$RUNNER_TEMP/age.tgz" "$RUNNER_TEMP/core.log" "$HOME/.ssh/core_read"
+
+  collect:
+    needs: run
+    if: always()
+    environment: heavy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          pattern: p*
+          path: ${{ runner.temp }}/artifacts
+          merge-multiple: true
+      - name: age
+        run: |
+          set -euo pipefail
+          curl -fsSLo "$RUNNER_TEMP/age.tgz" "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz"
+          echo "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd  $RUNNER_TEMP/age.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/age.tgz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/age/age" /usr/local/bin/age
+      - name: summary
+        run: python launcher.py --collect --in "$RUNNER_TEMP/artifacts" --out "$RUNNER_TEMP/summary" --run-id "${{ inputs.run_id }}"
+      - name: publish
+        env:
+          RESULTS_WRITE_KEY: ${{ secrets.RESULTS_WRITE_KEY }}
+          RESULTS_REPO: ${{ secrets.RESULTS_REPO }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$RESULTS_WRITE_KEY" > "$HOME/.ssh/results_write"
+          chmod 600 "$HOME/.ssh/results_write"
+          install -m 0644 known_hosts "$HOME/.ssh/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/results_write -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+          git clone -q "git@github.com:${RESULTS_REPO}.git" "$RUNNER_TEMP/results" > "$RUNNER_TEMP/results.log" 2>&1 || true
+          mkdir -p "$RUNNER_TEMP/results/runs/$RUN_ID"
+          cp "$RUNNER_TEMP/summary/summary.tar.age" "$RUNNER_TEMP/results/runs/$RUN_ID/"
+          cp "$RUNNER_TEMP/summary/manifest.txt" "$RUNNER_TEMP/results/runs/$RUN_ID/"
+          cd "$RUNNER_TEMP/results"
+          git config user.email "ci@users.noreply.github.com"
+          git config user.name "ci"
+          git add "runs/$RUN_ID"
+          git commit -q -m "summary $RUN_ID" || true
+          git push -q origin HEAD:main
+          echo "publish ok"
+      - name: cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/results" "$RUNNER_TEMP/results.log" "$RUNNER_TEMP/summary" "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/age" "$RUNNER_TEMP/age.tgz" "$HOME/.ssh/results_write"
