@@ -9,3 +9,4 @@ Generic batch runner.
   secret-free `pr-gate` only.
 
 No credentials, data or results are stored in this repository.
+Artifacts are kept for one day.
