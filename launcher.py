@@ -141,7 +141,12 @@ def write_data_manifest(outdir: Path, data_root: Path, data: dict, manifest: dic
     (outdir / "data_manifest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def artifact_id(task_id: str) -> str:
+    return task_id[1:] if task_id.startswith("t") and task_id[1:].isdigit() else task_id
+
+
 def package(work: Path, task: dict, recipients: Path, age_bin: str, engine_rc: int, log_path: Path) -> Path:
+    pid = artifact_id(str(task["id"]))
     outdir = work / "out"
     result = {
         "task": task["id"],
@@ -158,12 +163,12 @@ def package(work: Path, task: dict, recipients: Path, age_bin: str, engine_rc: i
         json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8"
     )
 
-    tar_path = work / f'p{task["id"]}.tar.gz'
+    tar_path = work / f"p{pid}.tar.gz"
     with tarfile.open(tar_path, "w:gz") as tar:
         tar.add(outdir, arcname="out")
         tar.add(log_path, arcname="run.log")
 
-    enc_path = work / f'p{task["id"]}.tar.age'
+    enc_path = work / f"p{pid}.tar.age"
     with open(log_path, "a", encoding="utf-8") as logf:
         subprocess.run(
             [age_bin, "-R", str(recipients), "-o", str(enc_path), str(tar_path)],
