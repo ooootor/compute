@@ -47,6 +47,19 @@ def test_requirements_are_hash_pinned():
         assert "--hash=sha256:" in line, line
 
 
+def test_data_hash_ignores_line_endings(tmp_path):
+    import sys
+
+    sys.path.insert(0, str(ROOT))
+    import launcher
+
+    crlf = tmp_path / "crlf.csv"
+    lf = tmp_path / "lf.csv"
+    crlf.write_bytes(b"open_time,close\r\n1,2\r\n")
+    lf.write_bytes(b"open_time,close\n1,2\n")
+    assert launcher.sha256_file_normalized(crlf) == launcher.sha256_file_normalized(lf)
+
+
 def test_workflows_are_manual_only():
     wf = ROOT / ".github" / "workflows"
     for path in wf.glob("*.yml"):
