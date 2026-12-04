@@ -34,7 +34,8 @@ jobs:
           tasks = [t.strip() for t in os.environ["TASKS"].split(",") if t.strip()]
           if not tasks:
               raise SystemExit("no tasks")
-          print("matrix=" + json.dumps({"include": [{"t": t} for t in tasks]}))
+          rows = [{"t": t, "n": (t[1:] if t.startswith("t") and t[1:].isdigit() else t)} for t in tasks]
+          print("matrix=" + json.dumps({"include": rows}))
           PY
 
   run:
@@ -88,7 +89,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: p${{ matrix.t }}
+          name: p${{ matrix.n }}
           path: ${{ runner.temp }}/w/*.age
           retention-days: 1
           if-no-files-found: warn
