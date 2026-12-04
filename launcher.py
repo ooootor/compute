@@ -31,6 +31,12 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def sha256_file_normalized(path: Path) -> str:
+    # Data gate compares content: CRLF (Windows) and LF (Linux) are the same CSV.
+    data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
 def read_manifest(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -61,9 +67,9 @@ def verify_task_data(root: Path, manifest: dict[str, str], data: dict) -> list[s
                 if not path.is_file():
                     bad.append(f"{rel}: missing")
                     continue
-                got = sha256_file(path)
+                got = sha256_file_normalized(path)
                 if got != want:
-                    bad.append(f"{rel}: sha256 mismatch")
+                    bad.append(f"{rel}: sha256 mismatch (got {got[:16]} want {want[:16]})")
     return bad
 
 
@@ -136,7 +142,7 @@ def write_data_manifest(outdir: Path, data_root: Path, data: dict, manifest: dic
                 rel = expected_rel(kind, symbol, month)
                 path = data_root / rel
                 if path.is_file():
-                    lines.append(f"{sha256_file(path)}  {rel}")
+                    lines.append(f"{sha256_file_normalized(path)}  {rel}")
     (outdir / "data_manifest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
