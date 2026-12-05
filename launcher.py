@@ -33,6 +33,7 @@ def sha256_file(path: Path) -> str:
 
 def sha256_file_normalized(path: Path) -> str:
     # Data gate compares content: CRLF (Windows) and LF (Linux) are the same CSV.
+    # A lone CR is normalized too.
     data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     return hashlib.sha256(data).hexdigest()
 
