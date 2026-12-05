@@ -60,6 +60,19 @@ def test_data_hash_ignores_line_endings(tmp_path):
     assert launcher.sha256_file_normalized(crlf) == launcher.sha256_file_normalized(lf)
 
 
+def test_data_hash_detects_content_changes(tmp_path):
+    import sys
+
+    sys.path.insert(0, str(ROOT))
+    import launcher
+
+    a = tmp_path / "a.csv"
+    b = tmp_path / "b.csv"
+    a.write_bytes(b"open_time,close\n1,2\n")
+    b.write_bytes(b"open_time,close\n1,3\n")
+    assert launcher.sha256_file_normalized(a) != launcher.sha256_file_normalized(b)
+
+
 def test_workflows_are_manual_only():
     wf = ROOT / ".github" / "workflows"
     for path in wf.glob("*.yml"):
