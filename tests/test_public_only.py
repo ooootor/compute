@@ -1,3 +1,4 @@
+import os
 import re
 import subprocess
 import sys
@@ -115,6 +116,47 @@ def test_from_manifest_skips_absent_months():
     ]
     rels_all = launcher.task_data_rels({"from_manifest": True}, manifest)
     assert len(rels_all) == 4
+
+
+def test_materialize_renames_loader_named_file(tmp_path):
+    import hashlib
+    import sys
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(ROOT))
+    import launcher
+
+    rel = "binance/futures_um/futures_funding/ADAUSDT/ADAUSDT-fundingRate-2020-01.csv"
+    want = hashlib.sha256(b"calc_time,rate\n").hexdigest()
+    d = tmp_path / rel
+    d.parent.mkdir(parents=True)
+    # загрузчик положил тот же файл под другим именем
+    (d.parent / "ADAUSDT-futures_funding-2020-01.csv").write_bytes(b"calc_time,rate\n")
+    fake = SimpleNamespace(KINDS={}, VISION="", USER_AGENT="")
+    bad = launcher.materialize_manifest(fake, tmp_path, [rel], {rel: want}, open(os.devnull, "w"))
+    assert bad == []
+    assert d.is_file()
+
+
+def test_materialize_reports_file_it_cannot_reproduce(tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(ROOT))
+    import launcher
+
+    rel = "binance/futures_um/futures_mark/ANTUSDT/ANTUSDT-futures_mark-2024-03.csv"
+    d = tmp_path / rel
+    d.parent.mkdir(parents=True)
+    d.write_bytes(b"not the manifest bytes\n")
+
+    class Broken:
+        KINDS = {"futures_mark": ("futures_um", "x/{sym}/{date}.zip", True)}
+        VISION = "https://example.invalid"
+        USER_AGENT = "x"
+
+    bad = launcher.materialize_manifest(Broken, tmp_path, [rel], {rel: "0" * 64}, open(os.devnull, "w"))
+    assert bad == [rel]
 
 
 def test_workflows_are_manual_only():

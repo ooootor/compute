@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -18,6 +19,8 @@ import subprocess
 import sys
 import tarfile
 import traceback
+import urllib.request
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -108,6 +111,63 @@ def to_crlf(root: Path) -> None:
         path.write_bytes(data)
 
 
+def raw_csv_bytes(dataload, kind: str, symbol: str, month: str) -> bytes:
+    """CSV из того же архива data.binance.vision, без нормализации.
+
+    Локальный набор T5 хранит часть файлов (mark price) в исходном виде
+    Binance — с 12 колонками; загрузчик их нормализует и теряет колонки.
+    Кэш сверяет файлы с манифестом, поэтому для таких файлов нужен исходник.
+    """
+    template = dataload.KINDS[kind][1]
+    url = f"{dataload.VISION}/{template.format(period='monthly', sym=symbol, date=month)}"
+    request = urllib.request.Request(url, headers={"User-Agent": dataload.USER_AGENT})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        blob = response.read()
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        return archive.read(archive.namelist()[0])
+
+
+def materialize_manifest(dataload, root: Path, rels: list[str], manifest: dict[str, str], logf) -> list[str]:
+    """Приводит скачанные файлы к путям и содержимому манифеста.
+
+    Загрузчик пишет файлы под своими именами (funding: `-futures_funding-`,
+    в старых наборах `-fundingRate-`) и в нормализованном виде.  Здесь файл
+    переименовывается в путь из манифеста; если после этого sha256 не совпал,
+    берётся исходный CSV из архива.  Возвращает список нерешённых путей.
+    """
+    bad: list[str] = []
+    for rel in rels:
+        want = manifest[rel]
+        path = root / rel
+        if path.is_file() and sha256_file_normalized(path) == want:
+            continue
+        month = path.name[-11:-4]
+        renamed = False
+        for candidate in sorted(path.parent.glob(f"*{month}*.csv")):
+            if candidate == path:
+                continue
+            if sha256_file_normalized(candidate) == want:
+                candidate.replace(path)
+                renamed = True
+                break
+        if renamed:
+            continue
+        parts = rel.split("/")
+        kind, symbol = parts[2], parts[3]
+        try:
+            data = raw_csv_bytes(dataload, kind, symbol, month)
+        except Exception as exc:  # сеть/архив: файл останется в списке ошибок
+            logf.write(f"raw fetch failed: {rel}: {exc}\n")
+            bad.append(rel)
+            continue
+        if hashlib.sha256(data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest() == want:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        else:
+            bad.append(rel)
+    return bad
+
+
 def download_task_data(core: Path, data: dict, work: Path, logf, manifest: dict[str, str] | None = None) -> Path:
     sys.path.insert(0, str(core / "tools" / "loader"))
     import dataload  # type: ignore
@@ -117,13 +177,17 @@ def download_task_data(core: Path, data: dict, work: Path, logf, manifest: dict[
         if data.get("from_manifest"):
             if manifest is None:
                 raise RuntimeError("from_manifest needs a manifest")
-            for rel in task_data_rels(data, manifest):
+            rels = task_data_rels(data, manifest)
+            for rel in rels:
                 parts = rel.split("/")
                 kind, symbol = parts[2], parts[3]
                 month = parts[4][-11:-4]
                 result = dataload.load_month(kind, symbol, month, out)
                 if result.get("status") not in ("ok", "cached"):
                     raise RuntimeError(f"data unavailable: {kind}/{month}")
+            unresolved = materialize_manifest(dataload, out, rels, manifest, logf)
+            if unresolved:
+                logf.write("manifest mismatch after raw fallback:\n" + "\n".join(unresolved) + "\n")
         else:
             for symbol in data.get("symbols", []):
                 for kind in data.get("kinds", []):
