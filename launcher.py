@@ -54,38 +54,85 @@ def expected_rel(kind: str, symbol: str, month: str) -> str:
     return f"binance/{market}/{kind}/{symbol}/{symbol}-{kind}-{month}.csv"
 
 
+def task_data_rels(data: dict, manifest: dict[str, str]) -> list[str]:
+    """Files a task needs.  With from_manifest the manifest is the source of
+    truth: late-listed symbols simply have no rows for the missing months, so
+    the Cartesian product symbols x months is not used."""
+    if data.get("from_manifest"):
+        symbols = set(data.get("symbols") or [])
+        kinds = set(data.get("kinds") or [])
+        rels = []
+        for rel in manifest:
+            parts = rel.split("/")
+            if len(parts) != 5 or parts[0] != "binance":
+                continue
+            kind, symbol = parts[2], parts[3]
+            if symbols and symbol not in symbols:
+                continue
+            if kinds and kind not in kinds:
+                continue
+            rels.append(rel)
+        return sorted(rels)
+    return [
+        expected_rel(kind, symbol, month)
+        for symbol in data.get("symbols", [])
+        for kind in data.get("kinds", [])
+        for month in data.get("months", [])
+    ]
+
+
 def verify_task_data(root: Path, manifest: dict[str, str], data: dict) -> list[str]:
     bad: list[str] = []
-    for symbol in data.get("symbols", []):
-        for kind in data.get("kinds", []):
-            for month in data.get("months", []):
-                rel = expected_rel(kind, symbol, month)
-                want = manifest.get(rel)
-                if want is None:
-                    bad.append(f"{rel}: not in manifest")
-                    continue
-                path = root / rel
-                if not path.is_file():
-                    bad.append(f"{rel}: missing")
-                    continue
-                got = sha256_file_normalized(path)
-                if got != want:
-                    bad.append(f"{rel}: sha256 mismatch (got {got[:16]} want {want[:16]})")
+    for rel in task_data_rels(data, manifest):
+        want = manifest.get(rel)
+        if want is None:
+            bad.append(f"{rel}: not in manifest")
+            continue
+        path = root / rel
+        if not path.is_file():
+            bad.append(f"{rel}: missing")
+            continue
+        got = sha256_file_normalized(path)
+        if got != want:
+            bad.append(f"{rel}: sha256 mismatch (got {got[:16]} want {want[:16]})")
     return bad
 
 
-def download_task_data(core: Path, data: dict, work: Path, logf) -> Path:
+def to_crlf(root: Path) -> None:
+    """Cloud loader writes LF; local T5 is CRLF and the engine's cache validity
+    check compares file sizes, so the downloaded chunk must be byte-identical
+    to the local set before the engine runs."""
+    for path in root.rglob("*.csv"):
+        data = path.read_bytes()
+        data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", b"\r\n")
+        path.write_bytes(data)
+
+
+def download_task_data(core: Path, data: dict, work: Path, logf, manifest: dict[str, str] | None = None) -> Path:
     sys.path.insert(0, str(core / "tools" / "loader"))
     import dataload  # type: ignore
 
     out = work / "data"
     with contextlib.redirect_stdout(logf), contextlib.redirect_stderr(logf):
-        for symbol in data.get("symbols", []):
-            for kind in data.get("kinds", []):
-                for month in data.get("months", []):
-                    result = dataload.load_month(kind, symbol, month, out)
-                    if result.get("status") not in ("ok", "cached"):
-                        raise RuntimeError(f"data unavailable: {kind}/{month}")
+        if data.get("from_manifest"):
+            if manifest is None:
+                raise RuntimeError("from_manifest needs a manifest")
+            for rel in task_data_rels(data, manifest):
+                parts = rel.split("/")
+                kind, symbol = parts[2], parts[3]
+                month = parts[4][-11:-4]
+                result = dataload.load_month(kind, symbol, month, out)
+                if result.get("status") not in ("ok", "cached"):
+                    raise RuntimeError(f"data unavailable: {kind}/{month}")
+        else:
+            for symbol in data.get("symbols", []):
+                for kind in data.get("kinds", []):
+                    for month in data.get("months", []):
+                        result = dataload.load_month(kind, symbol, month, out)
+                        if result.get("status") not in ("ok", "cached"):
+                            raise RuntimeError(f"data unavailable: {kind}/{month}")
+        if data.get("crlf"):
+            to_crlf(out)
     return out
 
 
@@ -109,6 +156,10 @@ def run_engine(core: Path, task: dict, work: Path, data_root: Path, logf) -> int
     outdir.mkdir(parents=True, exist_ok=True)
     if task.get("report"):
         argv += ["--out", str(outdir / task["report"])]
+    if task.get("cache"):
+        cache_dir = outdir / task["cache"]
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        argv += ["--cache", str(cache_dir)]
     if task.get("trades"):
         argv += ["--trades-out", str(outdir / task["trades"])]
 
@@ -137,13 +188,10 @@ def run_engine(core: Path, task: dict, work: Path, data_root: Path, logf) -> int
 
 def write_data_manifest(outdir: Path, data_root: Path, data: dict, manifest: dict[str, str]) -> None:
     lines = []
-    for symbol in data.get("symbols", []):
-        for kind in data.get("kinds", []):
-            for month in data.get("months", []):
-                rel = expected_rel(kind, symbol, month)
-                path = data_root / rel
-                if path.is_file():
-                    lines.append(f"{sha256_file_normalized(path)}  {rel}")
+    for rel in task_data_rels(data, manifest):
+        path = data_root / rel
+        if path.is_file():
+            lines.append(f"{sha256_file_normalized(path)}  {rel}")
     (outdir / "data_manifest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -212,7 +260,7 @@ def run_task(args) -> int:
                 if args.data_root:
                     data_root = Path(args.data_root).resolve()
                 else:
-                    data_root = download_task_data(core, task["data"], work, logf)
+                    data_root = download_task_data(core, task["data"], work, logf, manifest)
                 bad = verify_task_data(data_root, manifest, task["data"])
                 (work / "out").mkdir(parents=True, exist_ok=True)
                 write_data_manifest(work / "out", data_root, task["data"], manifest)

@@ -73,6 +73,50 @@ def test_data_hash_detects_content_changes(tmp_path):
     assert launcher.sha256_file_normalized(a) != launcher.sha256_file_normalized(b)
 
 
+def test_to_crlf_matches_local_byte_sizes(tmp_path):
+    import sys
+
+    sys.path.insert(0, str(ROOT))
+    import launcher
+
+    root = tmp_path / "data"
+    sub = root / "binance" / "futures_um" / "futures_klines" / "ADAUSDT"
+    sub.mkdir(parents=True)
+    f = sub / "ADAUSDT-futures_klines-2024-01.csv"
+    f.write_bytes(b"open_time,close\n1,2\n3,4\n")
+    launcher.to_crlf(root)
+    got = f.read_bytes()
+    assert got == b"open_time,close\r\n1,2\r\n3,4\r\n"
+    # каждый перевод строки занимает на байт больше; у локального T5 последняя
+    # строка без \n, поэтому размер = локальный + (число строк - 1)
+    f.write_bytes(b"open_time,close\n1,2\n3,4")
+    launcher.to_crlf(root)
+    got = f.read_bytes()
+    assert got == b"open_time,close\r\n1,2\r\n3,4"
+    assert len(got) == len(b"open_time,close\n1,2\n3,4") + 2
+
+
+def test_from_manifest_skips_absent_months():
+    import sys
+
+    sys.path.insert(0, str(ROOT))
+    import launcher
+
+    manifest = {
+        "binance/futures_um/futures_klines/ADAUSDT/ADAUSDT-futures_klines-2024-01.csv": "a",
+        "binance/futures_um/futures_klines/ADAUSDT/ADAUSDT-futures_klines-2024-03.csv": "b",
+        "binance/futures_um/futures_klines/ATOMUSDT/ATOMUSDT-futures_klines-2024-02.csv": "c",
+        "binance/futures_um/futures_mark/ADAUSDT/ADAUSDT-futures_mark-2024-01.csv": "d",
+    }
+    rels = launcher.task_data_rels({"from_manifest": True, "symbols": ["ADAUSDT"], "kinds": ["futures_klines"]}, manifest)
+    assert rels == [
+        "binance/futures_um/futures_klines/ADAUSDT/ADAUSDT-futures_klines-2024-01.csv",
+        "binance/futures_um/futures_klines/ADAUSDT/ADAUSDT-futures_klines-2024-03.csv",
+    ]
+    rels_all = launcher.task_data_rels({"from_manifest": True}, manifest)
+    assert len(rels_all) == 4
+
+
 def test_workflows_are_manual_only():
     wf = ROOT / ".github" / "workflows"
     for path in wf.glob("*.yml"):
