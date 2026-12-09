@@ -91,7 +91,7 @@ jobs:
         with:
           name: p${{ matrix.n }}
           path: ${{ runner.temp }}/w/*.age
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: warn
       - name: cleanup
         if: always()
