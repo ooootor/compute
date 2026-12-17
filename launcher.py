@@ -86,7 +86,9 @@ def task_data_rels(data: dict, manifest: dict[str, str]) -> list[str]:
 
 def verify_task_data(root: Path, manifest: dict[str, str], data: dict) -> list[str]:
     bad: list[str] = []
-    for rel in task_data_rels(data, manifest):
+    raw = bool(data.get("raw_sha256") or data.get("t5d"))
+    expected = task_data_rels(data, manifest)
+    for rel in expected:
         want = manifest.get(rel)
         if want is None:
             bad.append(f"{rel}: not in manifest")
@@ -95,10 +97,23 @@ def verify_task_data(root: Path, manifest: dict[str, str], data: dict) -> list[s
         if not path.is_file():
             bad.append(f"{rel}: missing")
             continue
-        got = sha256_file_normalized(path)
+        got = sha256_file(path) if raw else sha256_file_normalized(path)
         if got != want:
             bad.append(f"{rel}: sha256 mismatch (got {got[:16]} want {want[:16]})")
+    if data.get("t5d"):
+        allowed = set(expected)
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(root).as_posix()
+                if rel not in allowed:
+                    bad.append(f"{rel}: extra file")
     return bad
+
+
+def to_crlf_file(path: Path) -> None:
+    data = path.read_bytes()
+    data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", b"\r\n")
+    path.write_bytes(data)
 
 
 def to_crlf(root: Path) -> None:
@@ -106,9 +121,7 @@ def to_crlf(root: Path) -> None:
     check compares file sizes, so the downloaded chunk must be byte-identical
     to the local set before the engine runs."""
     for path in root.rglob("*.csv"):
-        data = path.read_bytes()
-        data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", b"\r\n")
-        path.write_bytes(data)
+        to_crlf_file(path)
 
 
 def raw_csv_bytes(dataload, kind: str, symbol: str, month: str) -> bytes:
@@ -168,13 +181,101 @@ def materialize_manifest(dataload, root: Path, rels: list[str], manifest: dict[s
     return bad
 
 
+def materialize_t5d(dataload, fima_loader, root: Path, rels: list[str], manifest: dict[str, str], logf) -> list[str]:
+    """t5d: файлы набора — сырые байты из манифеста, два загрузчика.
+
+    Месяцы, докачанные fima_loader (в манифесте есть .json-метаданные), собираются
+    им же; месяцы из t5c (только .csv) — dataload. Оба пишут LF, затем CSV и
+    .json-метаданные переводятся в CRLF, как в локальном t5d. Лишние файлы
+    (например .json от dataload для месяца без метаданных) удаляются."""
+    need: dict[tuple[str, str, str], dict[str, str | None]] = {}
+    for rel in rels:
+        parts = rel.split("/")
+        if len(parts) != 5:
+            continue
+        kind, symbol, name = parts[2], parts[3], parts[4]
+        month = name.rsplit(".", 1)[0][-7:]
+        key = (kind, symbol, month)
+        slot = need.setdefault(key, {"csv": None, "json": None})
+        if name.lower().endswith(".csv"):
+            slot["csv"] = rel
+        elif name.lower().endswith(".json"):
+            slot["json"] = rel
+
+    bad: list[str] = []
+    for (kind, symbol, month), slot in sorted(need.items()):
+        csv_rel = slot["csv"]
+        json_rel = slot["json"]
+        if csv_rel is None:
+            continue
+        use_fima = json_rel is not None
+        loader = fima_loader if use_fima else dataload
+        try:
+            result = loader.load_month(kind, symbol, month, root)
+        except Exception as exc:
+            logf.write(f"t5d loader failed: {csv_rel}: {exc}\n")
+            bad.append(csv_rel)
+            if json_rel:
+                bad.append(json_rel)
+            continue
+        if result.get("status") not in ("ok", "cached"):
+            logf.write(f"t5d loader status {result.get('status')}: {csv_rel}\n")
+            bad.append(csv_rel)
+            if json_rel:
+                bad.append(json_rel)
+            continue
+        csv_path = root / csv_rel
+        if not csv_path.is_file():
+            logf.write(f"t5d loader did not write: {csv_rel}\n")
+            bad.append(csv_rel)
+            if json_rel:
+                bad.append(json_rel)
+            continue
+        to_crlf_file(csv_path)
+        sidecar = csv_path.with_suffix(".json")
+        if use_fima:
+            if sidecar.is_file():
+                meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                meta["sha256_csv"] = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+                sidecar.write_bytes(
+                    json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8").replace(b"\n", b"\r\n")
+                )
+            else:
+                logf.write(f"t5d json sidecar missing: {json_rel}\n")
+                bad.append(json_rel)
+        else:
+            if sidecar.is_file():
+                sidecar.unlink()
+
+    allowed = set(rels)
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(root).as_posix()
+            if rel not in allowed:
+                logf.write(f"t5d removed extra file: {rel}\n")
+                path.unlink()
+    for rel in rels:
+        if manifest.get(rel) is not None and not (root / rel).is_file():
+            logf.write(f"t5d missing after materialize: {rel}\n")
+            bad.append(rel)
+    return sorted(set(bad))
+
+
 def download_task_data(core: Path, data: dict, work: Path, logf, manifest: dict[str, str] | None = None) -> Path:
     sys.path.insert(0, str(core / "tools" / "loader"))
     import dataload  # type: ignore
 
     out = work / "data"
     with contextlib.redirect_stdout(logf), contextlib.redirect_stderr(logf):
-        if data.get("from_manifest"):
+        if data.get("t5d"):
+            if manifest is None:
+                raise RuntimeError("t5d needs a manifest")
+            import fima_loader  # type: ignore
+            rels = task_data_rels(data, manifest)
+            unresolved = materialize_t5d(dataload, fima_loader, out, rels, manifest, logf)
+            if unresolved:
+                logf.write("t5d manifest unresolved:\n" + "\n".join(unresolved) + "\n")
+        elif data.get("from_manifest"):
             if manifest is None:
                 raise RuntimeError("from_manifest needs a manifest")
             rels = task_data_rels(data, manifest)
@@ -195,7 +296,7 @@ def download_task_data(core: Path, data: dict, work: Path, logf, manifest: dict[
                         result = dataload.load_month(kind, symbol, month, out)
                         if result.get("status") not in ("ok", "cached"):
                             raise RuntimeError(f"data unavailable: {kind}/{month}")
-        if data.get("crlf"):
+        if data.get("crlf") and not data.get("t5d"):
             to_crlf(out)
     return out
 
@@ -251,11 +352,13 @@ def run_engine(core: Path, task: dict, work: Path, data_root: Path, logf) -> int
 
 
 def write_data_manifest(outdir: Path, data_root: Path, data: dict, manifest: dict[str, str]) -> None:
+    raw = bool(data.get("raw_sha256") or data.get("t5d"))
     lines = []
     for rel in task_data_rels(data, manifest):
         path = data_root / rel
         if path.is_file():
-            lines.append(f"{sha256_file_normalized(path)}  {rel}")
+            digest = sha256_file(path) if raw else sha256_file_normalized(path)
+            lines.append(f"{digest}  {rel}")
     (outdir / "data_manifest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
