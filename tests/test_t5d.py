@@ -1,4 +1,5 @@
 import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -52,8 +53,39 @@ def test_t5d_raw_verify_and_extra(tmp_path):
     assert bad == ["extra.json: extra file"]
 
 
+def test_materialize_t5d_updates_json_sha256_csv(tmp_path):
+    """О113 п. 3: fima_loader на Linux пишет LF-CSV и .json с sha256_csv LF-байтов;
+    после materialize_t5d .json должен быть побайтно равен эталону Windows
+    (sha256_csv CRLF-байтов CSV, переносы CRLF)."""
+    import io
+
+    rel_csv = _rel("futures_klines", "AAA", "2021-01", "csv")
+    rel_json = _rel("futures_klines", "AAA", "2021-01", "json")
+    lf_csv = b"open_time,close\n3,4\n"
+    crlf_csv = lf_csv.replace(b"\n", b"\r\n")
+    lf_meta = {
+        "kind": "futures_klines",
+        "symbol": "AAA",
+        "month": "2021-01",
+        "rows": 1,
+        "sources": [{"file": "2021-01 monthly", "sha256_zip": "0" * 64}],
+        "sha256_csv": _sha(lf_csv),  # как на Linux: сумма LF-байтов
+    }
+    lf_json = json.dumps(lf_meta, ensure_ascii=False, indent=1).encode("utf-8")
+    crlf_meta = dict(lf_meta, sha256_csv=_sha(crlf_csv))
+    want_json = json.dumps(crlf_meta, ensure_ascii=False, indent=1).encode("utf-8").replace(b"\n", b"\r\n")
+    manifest = {rel_csv: _sha(crlf_csv), rel_json: _sha(want_json)}
+    fl = FakeLoader(lf_csv, sidecar=lf_json)
+    log = io.StringIO()
+    bad = launcher.materialize_t5d(object(), fl, tmp_path, sorted(manifest), manifest, log)
+    assert bad == []
+    assert (tmp_path / rel_csv).read_bytes() == crlf_csv
+    assert (tmp_path / rel_json).read_bytes() == want_json
+    data = {"from_manifest": True, "symbols": ["AAA"], "kinds": ["futures_klines"], "t5d": True}
+    assert launcher.verify_task_data(tmp_path, manifest, data) == []
+
+
 def test_materialize_t5d_dual_loader_and_cleanup(tmp_path):
-    import contextlib
     import io
 
     # Месяц t5c: в манифесте только csv -> dataload, его .json удаляется.
@@ -64,11 +96,16 @@ def test_materialize_t5d_dual_loader_and_cleanup(tmp_path):
     rel_f = _rel("futures_klines", "AAA", "2021-01", "csv")
     rel_fj = _rel("futures_klines", "AAA", "2021-01", "json")
     f_payload = b"open_time,close\n3,4\n"
-    fj_payload = b'{\r\n "a": 1\r\n}\r\n'
-    fl = FakeLoader(f_payload, sidecar=fj_payload)
+    f_crlf = f_payload.replace(b"\n", b"\r\n")
+    meta = {
+        "kind": "futures_klines", "symbol": "AAA", "month": "2021-01",
+        "sources": [], "sha256_csv": _sha(f_crlf),
+    }
+    fj_payload = json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8").replace(b"\n", b"\r\n")
+    fl = FakeLoader(f_payload, sidecar=json.dumps(dict(meta, sha256_csv=_sha(f_payload)), ensure_ascii=False, indent=1).encode("utf-8"))
     manifest = {
         rel_t5c: _sha(t5c_payload.replace(b"\n", b"\r\n")),
-        rel_f: _sha(f_payload.replace(b"\n", b"\r\n")),
+        rel_f: _sha(f_crlf),
         rel_fj: _sha(fj_payload),
     }
     log = io.StringIO()
@@ -78,7 +115,7 @@ def test_materialize_t5d_dual_loader_and_cleanup(tmp_path):
     assert fl.calls == [("futures_klines", "AAA", "2021-01")]
     assert (tmp_path / rel_t5c).read_bytes() == t5c_payload.replace(b"\n", b"\r\n")
     assert not (tmp_path / rel_t5c).with_suffix(".json").exists()
-    assert (tmp_path / rel_f).read_bytes() == f_payload.replace(b"\n", b"\r\n")
+    assert (tmp_path / rel_f).read_bytes() == f_crlf
     assert (tmp_path / rel_fj).read_bytes() == fj_payload
     data = {"from_manifest": True, "symbols": ["AAA"], "kinds": ["futures_klines"], "t5d": True}
     assert launcher.verify_task_data(tmp_path, manifest, data) == []

@@ -235,7 +235,11 @@ def materialize_t5d(dataload, fima_loader, root: Path, rels: list[str], manifest
         sidecar = csv_path.with_suffix(".json")
         if use_fima:
             if sidecar.is_file():
-                to_crlf_file(sidecar)
+                meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                meta["sha256_csv"] = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+                sidecar.write_bytes(
+                    json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8").replace(b"\n", b"\r\n")
+                )
             else:
                 logf.write(f"t5d json sidecar missing: {json_rel}\n")
                 bad.append(json_rel)

@@ -199,8 +199,8 @@ jobs:
           core = pathlib.Path(os.environ["CORE_DIR"])
           sys.path.insert(0, str(core / "tools" / "loader"))
           import dataload, fima_loader
-          root = pathlib.Path(tempfile.mkdtemp(prefix="t5d-check-"))
           for sym, month in [("AAVEUSDT", "2021-01"), ("ADAUSDT", "2022-01")]:
+              root = pathlib.Path(tempfile.mkdtemp(prefix="t5d-check-"))
               manifest = launcher.read_manifest(core / "manifests" / f"t5d_{sym}.sha256")
               kind = "futures_klines"
               base = f"binance/futures_um/{kind}/{sym}/{sym}-{kind}-{month}"
