@@ -45,7 +45,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 10
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -85,8 +85,18 @@ jobs:
           tar -xzf "$RUNNER_TEMP/age.tgz" -C "$RUNNER_TEMP"
           install -m 0755 "$RUNNER_TEMP/age/age" /usr/local/bin/age
           age --version > /dev/null
+      - name: disk before
+        run: |
+          df -h "$RUNNER_TEMP" || true
+          du -sh "$RUNNER_TEMP/c" 2>/dev/null || true
       - name: task
         run: python launcher.py --task "${{ matrix.t }}" --run-id "${{ inputs.run_id }}" --core "$RUNNER_TEMP/c" --work "$RUNNER_TEMP/w"
+      - name: disk after
+        if: always()
+        run: |
+          df -h "$RUNNER_TEMP" || true
+          du -sh "$RUNNER_TEMP/w/data" "$RUNNER_TEMP/w/out" 2>/dev/null || true
+          du -sh "$RUNNER_TEMP/c" 2>/dev/null || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
