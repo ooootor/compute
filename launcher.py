@@ -184,10 +184,12 @@ def materialize_manifest(dataload, root: Path, rels: list[str], manifest: dict[s
 def materialize_t5d(dataload, fima_loader, root: Path, rels: list[str], manifest: dict[str, str], logf) -> list[str]:
     """t5d: файлы набора — сырые байты из манифеста, два загрузчика.
 
-    Месяцы, докачанные fima_loader (в манифесте есть .json-метаданные), собираются
-    им же; месяцы из t5c (только .csv) — dataload. Оба пишут LF, затем CSV и
-    .json-метаданные переводятся в CRLF, как в локальном t5d. Лишние файлы
-    (например .json от dataload для месяца без метаданных) удаляются."""
+    В t5d .json-метаданные есть у месяцев обоих загрузчиков: fima_loader (нет
+    поля daily_fallback) и dataload (есть daily_fallback/daily_tried). Поэтому
+    месяц с .json сначала собирается fima_loader, при несовпадении сырых
+    sha256 — dataload (и наоборот для месяца без .json). Оба пишут LF, затем
+    CSV переводится в CRLF, в .json пересчитывается sha256_csv по CRLF-байтам
+    CSV и переносы ставятся CRLF; лишние файлы удаляются."""
     need: dict[tuple[str, str, str], dict[str, str | None]] = {}
     for rel in rels:
         parts = rel.split("/")
@@ -208,44 +210,46 @@ def materialize_t5d(dataload, fima_loader, root: Path, rels: list[str], manifest
         json_rel = slot["json"]
         if csv_rel is None:
             continue
-        use_fima = json_rel is not None
-        loader = fima_loader if use_fima else dataload
-        try:
-            result = loader.load_month(kind, symbol, month, root)
-        except Exception as exc:
-            logf.write(f"t5d loader failed: {csv_rel}: {exc}\n")
-            bad.append(csv_rel)
-            if json_rel:
-                bad.append(json_rel)
-            continue
-        if result.get("status") not in ("ok", "cached"):
-            logf.write(f"t5d loader status {result.get('status')}: {csv_rel}\n")
-            bad.append(csv_rel)
-            if json_rel:
-                bad.append(json_rel)
-            continue
+        expected = [r for r in (csv_rel, json_rel) if r]
+        candidates = [(fima_loader, "fima"), (dataload, "dataload")] if json_rel else [(dataload, "dataload"), (fima_loader, "fima")]
         csv_path = root / csv_rel
-        if not csv_path.is_file():
-            logf.write(f"t5d loader did not write: {csv_rel}\n")
-            bad.append(csv_rel)
-            if json_rel:
-                bad.append(json_rel)
-            continue
-        to_crlf_file(csv_path)
         sidecar = csv_path.with_suffix(".json")
-        if use_fima:
-            if sidecar.is_file():
+        matched = False
+        for loader, label in candidates:
+            for p in (csv_path, sidecar):
+                if p.is_file():
+                    p.unlink()
+            try:
+                result = loader.load_month(kind, symbol, month, root)
+            except Exception as exc:
+                logf.write(f"t5d {label} failed: {csv_rel}: {exc}\n")
+                continue
+            if result.get("status") not in ("ok", "cached"):
+                logf.write(f"t5d {label} status {result.get('status')}: {csv_rel}\n")
+                continue
+            if not csv_path.is_file():
+                logf.write(f"t5d {label} did not write: {csv_rel}\n")
+                continue
+            to_crlf_file(csv_path)
+            if json_rel is not None:
+                if not sidecar.is_file():
+                    logf.write(f"t5d {label} json sidecar missing: {json_rel}\n")
+                    continue
                 meta = json.loads(sidecar.read_text(encoding="utf-8"))
                 meta["sha256_csv"] = hashlib.sha256(csv_path.read_bytes()).hexdigest()
                 sidecar.write_bytes(
                     json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8").replace(b"\n", b"\r\n")
                 )
-            else:
-                logf.write(f"t5d json sidecar missing: {json_rel}\n")
-                bad.append(json_rel)
-        else:
-            if sidecar.is_file():
+            elif sidecar.is_file():
                 sidecar.unlink()
+            if all((root / rel).is_file() and hashlib.sha256((root / rel).read_bytes()).hexdigest() == manifest[rel]
+                   for rel in expected):
+                matched = True
+                break
+            logf.write(f"t5d {label} mismatch: {csv_rel}\n")
+        if not matched:
+            logf.write(f"t5d unresolved: {csv_rel}\n")
+            bad.extend(expected)
 
     allowed = set(rels)
     for path in sorted(root.rglob("*")):

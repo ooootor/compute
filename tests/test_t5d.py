@@ -121,6 +121,38 @@ def test_materialize_t5d_dual_loader_and_cleanup(tmp_path):
     assert launcher.verify_task_data(tmp_path, manifest, data) == []
 
 
+def test_materialize_t5d_falls_back_to_dataload_json(tmp_path):
+    """В t5d .json есть и у месяцев dataload (daily_fallback/daily_tried):
+    если fima_loader дал другие байты, materialize_t5d пробует dataload и
+    сохраняет его .json с пересчитанным по CRLF sha256_csv."""
+    import io
+
+    rel_csv = _rel("futures_klines", "1000BTTCUSDT", "2022-01", "csv")
+    rel_json = _rel("futures_klines", "1000BTTCUSDT", "2022-01", "json")
+    good_csv_lf = b"open_time,close\n1,2\n"
+    good_csv = good_csv_lf.replace(b"\n", b"\r\n")
+    meta = {
+        "kind": "futures_klines", "symbol": "1000BTTCUSDT", "month": "2022-01", "rows": 1,
+        "sources": [{"file": "2022-01 monthly", "sha256_zip": "0" * 64}],
+        "gaps": [], "missing_minutes": 0, "daily_fallback": False, "daily_tried": True,
+        "sha256_csv": _sha(good_csv),
+    }
+    good_json = json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8").replace(b"\n", b"\r\n")
+    manifest = {rel_csv: _sha(good_csv), rel_json: _sha(good_json)}
+    fl = FakeLoader(b"wrong fima csv\n", sidecar=b'{"kind": "futures_klines"}\n')
+    dl = FakeLoader(good_csv_lf, sidecar=json.dumps(dict(meta, sha256_csv=_sha(good_csv_lf)), ensure_ascii=False, indent=1).encode("utf-8"))
+    log = io.StringIO()
+    bad = launcher.materialize_t5d(dl, fl, tmp_path, sorted(manifest), manifest, log)
+    assert bad == []
+    assert fl.calls == [("futures_klines", "1000BTTCUSDT", "2022-01")]
+    assert dl.calls == [("futures_klines", "1000BTTCUSDT", "2022-01")]
+    assert (tmp_path / rel_csv).read_bytes() == good_csv
+    assert (tmp_path / rel_json).read_bytes() == good_json
+    assert "t5d fima mismatch" in log.getvalue()
+    data = {"from_manifest": True, "symbols": ["1000BTTCUSDT"], "kinds": ["futures_klines"], "t5d": True}
+    assert launcher.verify_task_data(tmp_path, manifest, data) == []
+
+
 def test_write_data_manifest_t5d_raw(tmp_path):
     data_root = tmp_path / "data"
     rel = _rel("futures_klines", "AAA", "2024-01", "csv")
