@@ -285,7 +285,8 @@ def materialize_t5k(dataload, fima_loader, core: Path, root: Path, rels: list[st
     """t5k: как t5d (два загрузчика, сырые байты, CRLF) плюс дозаполнение суток.
 
     Месяцы, которых дозаполнение не касается, совпадают с t5d и сверяются с манифестом сразу.
-    Месяцы с добавленными минутами сверяются после fima_day_fill.py --kinds last,mark.
+    Месяцы с добавленными минутами сверяются после fima_day_fill.py --kinds last,mark, когда
+    в каталоге уже есть файлы обоих видов (Last и Mark): дозаполнение идёт одним проходом после загрузки.
     """
     need: dict[tuple[str, str, str], dict[str, str | None]] = {}
     for rel in rels:
@@ -306,7 +307,32 @@ def materialize_t5k(dataload, fima_loader, core: Path, root: Path, rels: list[st
             for rel in expected
         )
 
+    def load_candidate(loader, kind: str, symbol: str, month: str, csv_rel: str, json_rel: str | None):
+        csv_path = root / csv_rel
+        sidecar = csv_path.with_suffix(".json")
+        for q in (csv_path, sidecar):
+            if q.is_file():
+                q.unlink()
+        result = loader.load_month(kind, symbol, month, root)
+        if result.get("status") not in ("ok", "cached"):
+            return False
+        if not csv_path.is_file():
+            return False
+        to_crlf_file(csv_path)
+        if json_rel is not None:
+            if not sidecar.is_file():
+                return False
+            meta = json.loads(sidecar.read_text(encoding="utf-8"))
+            meta["sha256_csv"] = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+            sidecar.write_bytes(
+                json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8").replace(b"\n", b"\r\n")
+            )
+        elif sidecar.is_file():
+            sidecar.unlink()
+        return True
+
     bad: list[str] = []
+    pending: list[dict] = []
     for (kind, symbol, month), slot in sorted(need.items()):
         csv_rel = slot["csv"]
         json_rel = slot["json"]
@@ -314,48 +340,63 @@ def materialize_t5k(dataload, fima_loader, core: Path, root: Path, rels: list[st
             continue
         expected = [r for r in (csv_rel, json_rel) if r]
         candidates = [(fima_loader, "fima"), (dataload, "dataload")] if json_rel else [(dataload, "dataload"), (fima_loader, "fima")]
-        csv_path = root / csv_rel
-        sidecar = csv_path.with_suffix(".json")
+        if kind in ("futures_klines", "futures_mark"):
+            loader, label = candidates[0]
+            try:
+                ok_load = load_candidate(loader, kind, symbol, month, csv_rel, json_rel)
+            except Exception as exc:
+                logf.write(f"t5k {label} failed: {csv_rel}: {exc}\n")
+                ok_load = False
+            if ok_load and matches(expected):
+                continue
+            logf.write(f"t5k {label} mismatch (deferred to day_fill): {csv_rel}\n")
+            pending.append({"kind": kind, "symbol": symbol, "month": month, "csv_rel": csv_rel, "json_rel": json_rel,
+                            "expected": expected, "alts": candidates[1:]})
+            continue
         matched = False
         for loader, label in candidates:
-            for p in (csv_path, sidecar):
-                if p.is_file():
-                    p.unlink()
             try:
-                result = loader.load_month(kind, symbol, month, root)
+                ok_load = load_candidate(loader, kind, symbol, month, csv_rel, json_rel)
             except Exception as exc:
                 logf.write(f"t5k {label} failed: {csv_rel}: {exc}\n")
                 continue
-            if result.get("status") not in ("ok", "cached"):
-                logf.write(f"t5k {label} status {result.get('status')}: {csv_rel}\n")
-                continue
-            if not csv_path.is_file():
-                logf.write(f"t5k {label} did not write: {csv_rel}\n")
-                continue
-            to_crlf_file(csv_path)
-            if json_rel is not None:
-                if not sidecar.is_file():
-                    logf.write(f"t5k {label} json sidecar missing: {json_rel}\n")
-                    continue
-                meta = json.loads(sidecar.read_text(encoding="utf-8"))
-                meta["sha256_csv"] = hashlib.sha256(csv_path.read_bytes()).hexdigest()
-                sidecar.write_bytes(
-                    json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8").replace(b"\n", b"\r\n")
-                )
-            elif sidecar.is_file():
-                sidecar.unlink()
-            if matches(expected):
+            if ok_load and matches(expected):
                 matched = True
                 break
-            if kind in ("futures_klines", "futures_mark"):
-                run_day_fill(core, root, logf)
-                if matches(expected):
-                    matched = True
-                    break
             logf.write(f"t5k {label} mismatch: {csv_rel}\n")
+            if ok_load and matches(expected):
+                matched = True
+                break
         if not matched:
             logf.write(f"t5k unresolved: {csv_rel}\n")
             bad.extend(expected)
+
+    if pending:
+        run_day_fill(core, root, logf)
+        rest = []
+        for item in pending:
+            if matches(item["expected"]):
+                continue
+            rest.append(item)
+        for item in rest:
+            ok = False
+            for loader, label in item["alts"]:
+                try:
+                    ok_load = load_candidate(loader, item["kind"], item["symbol"], item["month"], item["csv_rel"], item["json_rel"])
+                except Exception as exc:
+                    logf.write(f"t5k {label} failed: {item['csv_rel']}: {exc}\n")
+                    continue
+                if not ok_load:
+                    logf.write(f"t5k {label} status not ok: {item['csv_rel']}\n")
+                    continue
+                run_day_fill(core, root, logf)
+                if matches(item["expected"]):
+                    ok = True
+                    break
+                logf.write(f"t5k {label} mismatch: {item['csv_rel']}\n")
+            if not ok:
+                logf.write(f"t5k unresolved: {item['csv_rel']}\n")
+                bad.extend(item["expected"])
 
     allowed = set(rels)
     for path in sorted(root.rglob("*")):
@@ -369,7 +410,6 @@ def materialize_t5k(dataload, fima_loader, core: Path, root: Path, rels: list[st
             logf.write(f"t5k missing after materialize: {rel}\n")
             bad.append(rel)
     return sorted(set(bad))
-
 
 def download_task_data(core: Path, data: dict, work: Path, logf, manifest: dict[str, str] | None = None) -> Path:
     sys.path.insert(0, str(core / "tools" / "loader"))
